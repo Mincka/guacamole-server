@@ -829,17 +829,11 @@ struct guac_display {
     guac_flag render_state;
 
     /**
-     * Optional callback consulted before transmitting any default-layer
-     * `copy` operation. If non-NULL and returning non-zero, the affected
-     * copy is rewritten as an IMG operation so the worker threads will
-     * re-encode and transmit the destination region as a fresh image
-     * instead of a screen-to-screen copy.
-     *
-     * Currently set by the RDP protocol module so that cross-monitor
-     * SCRBLT blits are decomposed server-side, sparing connected clients
-     * from needing access to source pixels that aren't on their visible
-     * canvas region. NULL by default — single-protocol consumers do not
-     * pay any per-copy overhead.
+     * Callback which decides whether a copy from the previous frame of the
+     * default layer to the default layer must be sent as an image instead, or
+     * NULL if connected clients all hold the entire default layer and any copy
+     * may be sent. While this is set, the previous frame of the default layer
+     * is never used as the source of copies to other layers.
      */
     guac_display_should_decompose_copy_handler* should_decompose_copy;
 

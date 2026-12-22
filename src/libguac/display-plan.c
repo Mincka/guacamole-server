@@ -395,34 +395,27 @@ void guac_display_plan_apply(guac_display_plan* plan) {
                 int width  = guac_rect_width(&op->src.layer_rect.rect);
                 int height = guac_rect_height(&op->src.layer_rect.rect);
 
-                /* If a protocol module has installed a decomposition
-                 * callback (currently the RDP multi-monitor handler) and
-                 * decides this particular default-layer copy must not be
-                 * sent as a `copy` opcode, rewrite it as an IMG so the
-                 * worker threads will re-encode the destination region
-                 * from the pending frame buffer and transmit it as fresh
-                 * pixel data. The IMG fields (dirty_size, last_frame,
-                 * current_frame, layer) were populated when the operation
-                 * was originally constructed as an IMG in
-                 * guac_display_plan_create_visible_layer_ops; only `type`
-                 * and `dest` were rewritten by the plan-search copy
-                 * optimization, and we restore `dest` to a full rect
-                 * here.
+                /* If a protocol module has installed a decomposition callback,
+                 * connected clients may each hold only part of the default
+                 * layer, and therefore only part of the buffer containing its
+                 * previous frame. Copies from that buffer within the default
+                 * layer are sent only if the callback allows it. Copies from
+                 * that buffer to any other layer, such as the mouse cursor,
+                 * are never sent, as other layers are needed by all clients.
                  *
-                 * The src-layer restriction matches only screen-to-screen
-                 * copies originating from the default layer's last-frame
-                 * backing buffer — i.e. copies produced by plan-search's
-                 * hash-matching screen-copy optimization. Layer-to-layer
-                 * copies for the end-of-frame backup path
-                 * (guac_display_layer.layer → last_frame_buffer in
-                 * display-worker.c) are not multi-monitor-sensitive and
-                 * are intentionally left as `copy` opcodes regardless. */
+                 * Copies that cannot be sent are changed back to the image
+                 * operations they were created as by
+                 * PFW_LFR_guac_display_plan_create(). The search for copies
+                 * replaced only the type, source, and destination of the
+                 * operation, thus everything else needed by the worker threads
+                 * to encode the destination region is still present. */
                 if (display->should_decompose_copy != NULL
-                        && op->src.layer_rect.layer == display_layer->last_frame_buffer
-                        && display->should_decompose_copy(
+                        && op->src.layer_rect.layer == display->default_layer->last_frame_buffer
+                        && (display_layer != display->default_layer
+                            || display->should_decompose_copy(
                                 display->should_decompose_copy_closure,
                                 src_x, src_y, width, height,
-                                op->dest.left, op->dest.top)) {
+                                op->dest.left, op->dest.top))) {
 
                     op->type = GUAC_DISPLAY_PLAN_OPERATION_IMG;
                     guac_rect_init(&op->dest, op->dest.left, op->dest.top,

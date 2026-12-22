@@ -248,27 +248,25 @@ void guac_display_stop(guac_display* display);
 void guac_display_free(guac_display* display);
 
 /**
- * Callback that decides whether a particular default-layer copy operation
- * (a Guacamole protocol `copy` opcode within the default layer) should be
- * transmitted as a fresh encoded image instead of a screen-to-screen
- * copy. This exists primarily so multi-monitor protocols (currently RDP)
- * can detect when a source-to-destination blit crosses between monitor
- * regions — a case the connected client cannot represent as a `copy`
- * when each browser window's canvas is clipped per-monitor.
+ * Callback which decides whether a copy within the default layer must be sent
+ * as an image instead. When part of the default layer changes to match
+ * something that was elsewhere in the previous frame, guac_display normally
+ * sends a copy from the previous frame rather than new image data. This is not
+ * possible if a connected client holds only part of the default layer, as is
+ * the case for multi-monitor connections where each browser window holds only
+ * the region of its own monitor, and the source of the copy is outside that
+ * part.
  *
- * Thread safety: the callback is invoked from the libguac display flush
- * thread, which is distinct from any protocol-specific input thread. If
- * the callback consults state that may be mutated concurrently (e.g.
- * monitor topology in the RDP case), it is responsible for acquiring
- * the appropriate protocol-side lock. Even with locking, the verdict
- * returned by the callback reflects a single point-in-time snapshot:
- * if the underlying state changes immediately after the callback
- * releases its lock, the verdict may have been computed against state
- * that is no longer current by the time the resulting plan operation
- * is executed. The cost of such a stale verdict is bounded (at worst
- * one extra image transmission or one missed decomposition per frame,
- * self-healing on the next frame); implementations need not attempt to
- * eliminate the window.
+ * This callback is invoked by the thread that is flushing the frame while that
+ * thread holds locks internal to guac_display. It must not block and must not
+ * call other guac_display functions. If it relies on state that may be
+ * modified by other threads, it is responsible for synchronizing access to
+ * that state. Returning true is always safe.
+ *
+ * NOTE: The decision applies only to the state known to the callback at the
+ * time it is invoked. If a copy is sent that a client cannot perform, the
+ * affected region remains incorrect for that client until its contents next
+ * change, as guac_display does not resend unchanged data.
  *
  * @param closure
  *     The opaque user pointer that was passed to
@@ -306,17 +304,20 @@ typedef bool guac_display_should_decompose_copy_handler(void* closure,
         int dst_x, int dst_y);
 
 /**
- * Installs a callback that decides whether a particular default-layer
- * copy operation should be decomposed into a fresh image transmission.
- * The callback is consulted for every default-layer `copy` operation
- * before it is sent. If unset (the default), all copy operations are
- * transmitted unchanged.
+ * Sets the callback which decides whether copies within the default layer must
+ * be sent as images instead. If no callback is set (the default), all copies
+ * are sent. While a callback is set, the previous frame of the default layer
+ * is never used as the source of copies to other layers, such as the mouse
+ * cursor.
+ *
+ * This function must be called before anything is drawn to the display, and
+ * the closure must remain valid until the display has been stopped or freed.
  *
  * @param display
- *     The display whose copy emission should be wrapped.
+ *     The display to set the callback of.
  *
  * @param handler
- *     The callback to consult, or NULL to clear any installed callback.
+ *     The callback to invoke, or NULL to allow all copies.
  *
  * @param closure
  *     An opaque user pointer that will be passed to the callback on each
