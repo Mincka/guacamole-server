@@ -25,7 +25,11 @@
 #include <freerdp/client/disp.h>
 #include <freerdp/freerdp.h>
 #include <guacamole/client.h>
+#include <guacamole/rect.h>
 #include <guacamole/timestamp.h>
+
+#include <pthread.h>
+#include <stdbool.h>
 
 /**
  * The minimum value for width or height, in pixels.
@@ -117,6 +121,29 @@ typedef struct guac_rdp_disp {
      * resized.
      */
     bool resize_needed;
+
+    /**
+     * The monitor regions last published to the client in the
+     * "multimon-layout" parameter, in coordinates of the default layer. Each
+     * browser window holds only its own region of the default layer, so these
+     * are the regions that a copy within the default layer must not cross.
+     * This differs from the monitors array while a requested change has not
+     * yet been applied by the RDP server. NULL if nothing has been published.
+     * Guarded by published_lock.
+     */
+    guac_rect* published_monitors;
+
+    /**
+     * The number of entries in published_monitors. Guarded by published_lock.
+     */
+    int published_monitors_count;
+
+    /**
+     * Lock which guards published_monitors and published_monitors_count,
+     * which are written by the RDP client thread and read while guac_display
+     * flushes a frame.
+     */
+    pthread_mutex_t published_lock;
 
 } guac_rdp_disp;
 
@@ -246,6 +273,63 @@ void guac_rdp_disp_reconnect_complete(guac_rdp_disp* disp);
  *     Non-zero if a reconnect is needed, zero otherwise.
  */
 int guac_rdp_disp_reconnect_needed(guac_rdp_disp* disp);
+
+/**
+ * Records the monitor regions which are about to be published to the client
+ * in the "multimon-layout" parameter, for later use by
+ * guac_rdp_disp_should_decompose_copy(). As the client does, the regions are
+ * shifted vertically such that the topmost monitor is at the top edge of the
+ * default layer.
+ *
+ * @param disp
+ *     The display update module to update.
+ *
+ * @param monitors
+ *     The regions being published.
+ *
+ * @param count
+ *     The number of regions being published.
+ */
+void guac_rdp_disp_set_published_monitors(guac_rdp_disp* disp,
+        const guac_rect* monitors, int count);
+
+/**
+ * Decides whether a copy within the default layer must be sent as an image
+ * instead, because its source and destination are not both within a single one
+ * of the monitor regions last published to the client. Each browser window
+ * holds only its own monitor's region of the default layer, so it cannot copy
+ * pixels from another monitor's region. Registered with
+ * guac_display_set_should_decompose_copy_handler() and called while
+ * guac_display flushes a frame; see
+ * guac_display_should_decompose_copy_handler.
+ *
+ * @param closure
+ *     The guac_rdp_disp of the connection.
+ *
+ * @param src_x
+ *     The X coordinate of the source region's top-left corner.
+ *
+ * @param src_y
+ *     The Y coordinate of the source region's top-left corner.
+ *
+ * @param width
+ *     The width of the copied region, in pixels.
+ *
+ * @param height
+ *     The height of the copied region, in pixels.
+ *
+ * @param dst_x
+ *     The X coordinate of the destination region's top-left corner.
+ *
+ * @param dst_y
+ *     The Y coordinate of the destination region's top-left corner.
+ *
+ * @return
+ *     true if the copy must be sent as an image, false if it can be sent as a
+ *     copy.
+ */
+bool guac_rdp_disp_should_decompose_copy(void* closure,
+        int src_x, int src_y, int width, int height, int dst_x, int dst_y);
 
 #endif
 

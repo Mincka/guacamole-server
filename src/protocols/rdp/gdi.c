@@ -17,6 +17,7 @@
  * under the License.
  */
 
+#include "channels/disp.h"
 #include "color.h"
 #include "rdp.h"
 #include "settings.h"
@@ -30,8 +31,10 @@
 #include <guacamole/assert.h>
 #include <guacamole/client.h>
 #include <guacamole/display.h>
+#include <guacamole/mem.h>
 #include <guacamole/protocol.h>
 #include <guacamole/protocol-constants.h>
+#include <guacamole/rect.h>
 #include <winpr/wtypes.h>
 
 #include <stddef.h>
@@ -198,31 +201,51 @@ BOOL guac_rdp_gdi_desktop_resize(rdpContext* context) {
     int pos = 0;
     pos += snprintf(json + pos, JSON_BUFFER_SIZE - pos, "{");
 
-    for (int i = 0; i < rdp_client->disp->monitors_count; i++) {
+    /* The regions being published, for guac_rdp_disp_should_decompose_copy() */
+    int monitors_count = rdp_client->disp->monitors_count;
+    guac_rect* published = guac_mem_alloc(monitors_count, sizeof(guac_rect));
+    int published_count = 0;
+
+    for (int i = 0; i < monitors_count; i++) {
+
+        /* Read each monitor only once, so that the regions recorded match
+         * those sent even if a new size is requested in the meantime */
+        guac_rdp_disp_monitor monitor = rdp_client->disp->monitors[i];
 
         /* Skip monitors that have not been initialized yet */
-        if (rdp_client->disp->monitors[i].requested_width == 0 ||
-            rdp_client->disp->monitors[i].requested_height == 0) {
+        if (monitor.requested_width == 0 || monitor.requested_height == 0)
             continue;
-        }
 
         /* Append monitor information to JSON string */
         pos += snprintf(json + pos, JSON_BUFFER_SIZE - pos,
             "\"%d\": {\"left\":%d,\"top\":%d,\"width\":%d,\"height\":%d}",
             i,
-            rdp_client->disp->monitors[i].left_offset,
-            rdp_client->disp->monitors[i].top_offset,
-            rdp_client->disp->monitors[i].requested_width,
-            rdp_client->disp->monitors[i].requested_height
+            monitor.left_offset,
+            monitor.top_offset,
+            monitor.requested_width,
+            monitor.requested_height
+        );
+
+        guac_rect_init(&published[published_count++],
+            monitor.left_offset,
+            monitor.top_offset,
+            monitor.requested_width,
+            monitor.requested_height
         );
 
         /* Add comma between monitors, but not after the last one */
-        if (i + 1 < rdp_client->disp->monitors_count)
+        if (i + 1 < monitors_count)
             pos += snprintf(json + pos, JSON_BUFFER_SIZE - pos, ",");
 
     }
 
     snprintf(json + pos, JSON_BUFFER_SIZE - pos, "}");
+
+    /* Record the regions before publishing them, so that no copy crossing them
+     * is sent once the client may already be cropping by them */
+    guac_rdp_disp_set_published_monitors(rdp_client->disp, published,
+            published_count);
+    guac_mem_free(published);
 
     /* Send monitor info to the client */
     guac_protocol_send_set(client->socket, (const guac_layer*) default_layer,

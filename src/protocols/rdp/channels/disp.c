@@ -31,6 +31,8 @@
 #include <guacamole/rect.h>
 #include <guacamole/timestamp.h>
 
+#include <pthread.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -55,11 +57,18 @@ guac_rdp_disp* guac_rdp_disp_alloc(guac_client* client) {
     disp->monitors[0].left_offset = 0;
     disp->monitors_count = 1;
 
+    /* No layout has been published to the client */
+    disp->published_monitors = NULL;
+    disp->published_monitors_count = 0;
+    pthread_mutex_init(&disp->published_lock, NULL);
+
     return disp;
 
 }
 
 void guac_rdp_disp_free(guac_rdp_disp* disp) {
+    pthread_mutex_destroy(&disp->published_lock);
+    guac_mem_free(disp->published_monitors);
     guac_mem_free(disp->monitors);
     guac_mem_free(disp);
 }
@@ -446,3 +455,83 @@ void guac_rdp_disp_reconnect_complete(guac_rdp_disp* disp) {
     disp->last_request = guac_timestamp_current();
 }
 
+void guac_rdp_disp_set_published_monitors(guac_rdp_disp* disp,
+        const guac_rect* monitors, int count) {
+
+    /* The default layer starts at the top of the topmost monitor, while
+     * offsets are relative to the primary monitor and may be negative */
+    int min_top = 0;
+    for (int i = 0; i < count; i++) {
+        if (monitors[i].top < min_top)
+            min_top = monitors[i].top;
+    }
+
+    pthread_mutex_lock(&disp->published_lock);
+
+    disp->published_monitors = guac_mem_realloc_or_die(disp->published_monitors,
+            count, sizeof(guac_rect));
+    disp->published_monitors_count = count;
+
+    for (int i = 0; i < count; i++) {
+        disp->published_monitors[i] = monitors[i];
+        disp->published_monitors[i].top -= min_top;
+        disp->published_monitors[i].bottom -= min_top;
+    }
+
+    pthread_mutex_unlock(&disp->published_lock);
+
+}
+
+/**
+ * Returns whether the given region is entirely within the given monitor.
+ *
+ * @param monitor
+ *     The monitor region to test against.
+ *
+ * @param x
+ *     The X coordinate of the region's top-left corner.
+ *
+ * @param y
+ *     The Y coordinate of the region's top-left corner.
+ *
+ * @param width
+ *     The width of the region, in pixels.
+ *
+ * @param height
+ *     The height of the region, in pixels.
+ *
+ * @return
+ *     true if the region is entirely within the monitor, false otherwise.
+ */
+static bool guac_rdp_disp_monitor_contains(const guac_rect* monitor,
+        int x, int y, int width, int height) {
+    return x >= monitor->left && x + width  <= monitor->right
+        && y >= monitor->top  && y + height <= monitor->bottom;
+}
+
+bool guac_rdp_disp_should_decompose_copy(void* closure,
+        int src_x, int src_y, int width, int height, int dst_x, int dst_y) {
+
+    guac_rdp_disp* disp = (guac_rdp_disp*) closure;
+
+    /* This is called while libguac holds its own locks, so it must not block.
+     * Sending an image is always correct, so do that if the layout is being
+     * updated. */
+    if (pthread_mutex_trylock(&disp->published_lock) != 0)
+        return true;
+
+    /* With a single monitor, the only window holds the whole default layer */
+    bool decompose = disp->published_monitors_count > 1;
+
+    /* The copy can stay a copy if any one monitor holds all of it */
+    for (int i = 0; i < disp->published_monitors_count && decompose; i++) {
+        const guac_rect* monitor = &disp->published_monitors[i];
+        if (guac_rdp_disp_monitor_contains(monitor, src_x, src_y, width, height)
+                && guac_rdp_disp_monitor_contains(monitor, dst_x, dst_y, width, height))
+            decompose = false;
+    }
+
+    pthread_mutex_unlock(&disp->published_lock);
+    return decompose;
+
+}

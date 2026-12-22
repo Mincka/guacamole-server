@@ -814,6 +814,13 @@ static int guac_rdp_handle_connection(guac_client* client) {
     /* Create display */
     rdp_client->display = guac_display_alloc(client);
 
+    /* Each browser window of a multi-monitor connection holds only its own
+     * monitor's region of the default layer, so copies between regions must
+     * be sent as images */
+    if (settings->max_secondary_monitors > 0)
+        guac_display_set_should_decompose_copy_handler(rdp_client->display,
+                guac_rdp_disp_should_decompose_copy, rdp_client->disp);
+
     guac_display_layer* default_layer = guac_display_default_layer(rdp_client->display);
     guac_display_layer_resize(default_layer, rdp_client->settings->width, rdp_client->settings->height);
 

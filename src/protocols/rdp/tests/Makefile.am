@@ -35,14 +35,18 @@ ACLOCAL_AMFLAGS = -I m4
 check_PROGRAMS = test_rdp
 TESTS = $(check_PROGRAMS)
 
-test_rdp_SOURCES =      \
-    fs/basename.c       \
+test_rdp_SOURCES =                \
+    disp/should_decompose_copy.c  \
+    fs/basename.c                 \
     fs/normalize_path.c
 
+# NOTE: -pedantic is not used here, as the headers of FreeRDP 2 do not compile
+# with both -pedantic and -Werror
 test_rdp_CFLAGS =                \
-    -Werror -Wall -pedantic      \
+    -Werror -Wall                \
     @LIBGUAC_CLIENT_RDP_INCLUDE@ \
-    @LIBGUAC_INCLUDE@
+    @LIBGUAC_INCLUDE@            \
+    @RDP_CFLAGS@
 
 test_rdp_LDADD =               \
     @CUNIT_LIBS@               \
