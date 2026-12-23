@@ -33,6 +33,7 @@
 #include <guacamole/rwlock.h>
 #include <guacamole/user.h>
 
+#include <limits.h>
 #include <stdlib.h>
 
 int guac_rdp_user_mouse_handler(guac_user* user, int x, int y, int mask) {
@@ -110,6 +111,13 @@ int guac_rdp_user_size_handler(guac_user* user, int width, int height,
     /* Convert client pixels to remote pixels */
     width  = width  * settings->resolution / user->info.optimal_resolution;
     height = height * settings->resolution / user->info.optimal_resolution;
+    top_offset = guac_rdp_disp_scale_offset(top_offset,
+            settings->resolution, user->info.optimal_resolution);
+
+    /* The left offset is INT_MIN if the client did not provide one */
+    if (left_offset != INT_MIN)
+        left_offset = guac_rdp_disp_scale_offset(left_offset,
+                settings->resolution, user->info.optimal_resolution);
 
     /* Send display update */
     guac_rdp_disp_set_size(rdp_client->disp, settings, rdp_inst, width, height,

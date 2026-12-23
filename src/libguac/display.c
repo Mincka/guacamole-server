@@ -243,6 +243,13 @@ void guac_display_set_should_decompose_copy_handler(guac_display* display,
     display->should_decompose_copy_closure = closure;
 }
 
+void guac_display_resend_default_layer(guac_display* display) {
+    guac_rwlock_acquire_write_lock(&display->pending_frame.lock);
+    display->resend_default_layer = 1;
+    display->pending_frame_dirty_excluding_mouse = 1;
+    guac_rwlock_release_lock(&display->pending_frame.lock);
+}
+
 void guac_display_dup(guac_display* display, guac_socket* socket) {
 
     guac_client* client = display->client;

@@ -843,6 +843,16 @@ struct guac_display {
      */
     void* should_decompose_copy_closure;
 
+    /**
+     * Non-zero if the entire default layer must be sent as part of the next
+     * frame, including anything that has not changed, zero otherwise. See
+     * guac_display_resend_default_layer().
+     *
+     * IMPORTANT: The pending_frame.lock must be acquired for writing before
+     * accessing this member.
+     */
+    int resend_default_layer;
+
 };
 
 /**

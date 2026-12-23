@@ -327,6 +327,23 @@ void guac_display_set_should_decompose_copy_handler(guac_display* display,
         guac_display_should_decompose_copy_handler* handler, void* closure);
 
 /**
+ * Requests that the next frame include the entire default layer, rather than
+ * only what has changed since the previous frame. This is necessary if
+ * connected clients each hold only part of the default layer and the part that
+ * they hold has changed, as is the case when the monitors of a multi-monitor
+ * connection are rearranged: guac_display cannot otherwise know that data it
+ * has already sent is not held by the client that now needs it.
+ *
+ * This function does not itself cause a frame to be flushed. If the display is
+ * flushed by a render thread, that thread must be notified with
+ * guac_display_render_thread_notify_modified().
+ *
+ * @param display
+ *     The display whose default layer should be sent in its entirety.
+ */
+void guac_display_resend_default_layer(guac_display* display);
+
+/**
  * Replicates the current remote display state across the given socket. When
  * new users join a particular guac_client, this function should be used to
  * synchronize those users with the current display state.

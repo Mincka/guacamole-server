@@ -165,6 +165,19 @@ guac_display_plan* PFW_LFR_guac_display_plan_create(guac_display* display) {
          * otherwise rely on proper reporting of modified regions by callers of
          * the open/close layer functions. */
         guac_rect dirty = current->pending_frame.dirty;
+
+        /* Process the entire default layer if it must be sent again in full.
+         * Clients may not have the contents of the previous frame in this
+         * case, so nothing may be copied from it. */
+        int resend = (current == display->default_layer
+                && display->resend_default_layer);
+        if (resend) {
+            guac_rect_init(&dirty, 0, 0, current->pending_frame.width,
+                    current->pending_frame.height);
+            current->pending_frame.search_for_copies = 0;
+            display->resend_default_layer = 0;
+        }
+
         if (guac_rect_is_empty(&dirty)) {
             current = current->pending_frame.next;
             continue;
@@ -242,7 +255,7 @@ guac_display_plan* PFW_LFR_guac_display_plan_create(guac_display* display) {
 
                     /* Any line that is completely outside the bounds of the
                      * previous frame is dirty (nothing to compare against) */
-                    if (y >= current->last_frame.height || corner_x >= current->last_frame.width) {
+                    if (resend || y >= current->last_frame.height || corner_x >= current->last_frame.width) {
                         guac_display_plan_mark_dirty(current, current_cell, &op_count, corner_x, y, width);
                         guac_rect_extend(&current->pending_frame.dirty, &current_cell->dirty);
                     }

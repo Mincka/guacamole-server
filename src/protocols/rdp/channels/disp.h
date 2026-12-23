@@ -48,6 +48,13 @@
 #define GUAC_RDP_DISP_UPDATE_INTERVAL 500
 
 /**
+ * The largest distance between a monitor and the primary monitor that a client
+ * may request in any direction, in pixels. This is far larger than any usable
+ * layout, and exists only to keep calculations from overflowing.
+ */
+#define GUAC_RDP_DISP_MAX_OFFSET 65536
+
+/**
  * Monitor properties (size, position).
  */
 typedef struct guac_rdp_disp_monitor {
@@ -68,12 +75,30 @@ typedef struct guac_rdp_disp_monitor {
     int x_position;
 
     /**
-     * The offset of the monitor from the top of the layout, in pixels.
+     * The offset of the top of the monitor from the top of the primary
+     * monitor as requested by the client, in pixels.
+     */
+    int requested_top;
+
+    /**
+     * The offset of the left side of the monitor from the left side of the
+     * primary monitor as requested by the client, in pixels, or INT_MIN if the
+     * client did not provide one.
+     */
+    int requested_left;
+
+    /**
+     * The offset of the top of the monitor from the top of the primary
+     * monitor, in pixels, as assigned by guac_rdp_disp_arrange_monitors().
+     * This is negative if the monitor starts above the primary monitor.
      */
     int top_offset;
 
     /**
-     * The offset of the monitor from the left of the layout, in pixels.
+     * The offset of the left side of the monitor from the left side of the
+     * primary monitor, in pixels, as assigned by
+     * guac_rdp_disp_arrange_monitors(). This is negative if the monitor starts
+     * to the left of the primary monitor.
      */
     int left_offset;
 
@@ -224,10 +249,66 @@ void guac_rdp_disp_load_plugin(rdpContext* context);
  *    The position of the monitor to resize, relative to other monitors.
  *
  * @param top_offset
- *   The offset of the monitor from the top of the screen, in pixels.
+ *   The offset of the monitor from the top of the primary monitor, in pixels.
+ *
+ * @param left_offset
+ *   The offset of the monitor from the left side of the primary monitor, in
+ *   pixels, or INT_MIN if not known. If not known, the monitor is placed to
+ *   the right of all monitors with lower positions.
  */
 void guac_rdp_disp_set_size(guac_rdp_disp* disp, guac_rdp_settings* settings,
-        freerdp* rdp_inst, int width, int height, int x_position, int top_offset);
+        freerdp* rdp_inst, int width, int height, int x_position,
+        int top_offset, int left_offset);
+
+/**
+ * Converts an offset between monitors from client pixels to remote pixels,
+ * first limiting it to GUAC_RDP_DISP_MAX_OFFSET in either direction.
+ *
+ * @param offset
+ *     The offset to convert, in client pixels.
+ *
+ * @param resolution
+ *     The resolution of the remote display, in DPI.
+ *
+ * @param optimal_resolution
+ *     The resolution of the client display, in DPI.
+ *
+ * @return
+ *     The equivalent offset in remote pixels.
+ */
+int guac_rdp_disp_scale_offset(int offset, int resolution,
+        int optimal_resolution);
+
+/**
+ * Assigns the top_offset and left_offset of each of the given monitors, such
+ * that the arrangement is as close as possible to that requested by the client
+ * while being acceptable to the RDP server: the primary monitor is at (0, 0),
+ * no monitors overlap, and each monitor touches another.
+ *
+ * The positions requested by clients cannot be used as they are. They are the
+ * positions of browser windows, which typically have space between them (the
+ * borders and toolbars of those windows) or overlap. A monitor whose window is
+ * mostly in front of the primary monitor's window has no meaningful position,
+ * and is placed to the right of all others.
+ *
+ * @param monitors
+ *     The monitors to arrange. The first is the primary monitor.
+ *
+ * @param count
+ *     The number of monitors.
+ */
+void guac_rdp_disp_arrange_monitors(guac_rdp_disp_monitor* monitors, int count);
+
+/**
+ * Sends the current monitor layout to all connected clients using the
+ * "multimon-layout" parameter of the default layer. If this changes which part
+ * of the default layer is held by any browser window, the default layer is
+ * sent again in full with the next frame.
+ *
+ * @param disp
+ *     The display update module whose layout should be sent.
+ */
+void guac_rdp_disp_publish_layout(guac_rdp_disp* disp);
 
 /**
  * Sends an actual display update request to the RDP server based on previous
@@ -278,8 +359,8 @@ int guac_rdp_disp_reconnect_needed(guac_rdp_disp* disp);
  * Records the monitor regions which are about to be published to the client
  * in the "multimon-layout" parameter, for later use by
  * guac_rdp_disp_should_decompose_copy(). As the client does, the regions are
- * shifted vertically such that the topmost monitor is at the top edge of the
- * default layer.
+ * shifted such that the topmost and leftmost monitors are at the top and left
+ * edges of the default layer.
  *
  * @param disp
  *     The display update module to update.
@@ -289,8 +370,13 @@ int guac_rdp_disp_reconnect_needed(guac_rdp_disp* disp);
  *
  * @param count
  *     The number of regions being published.
+ *
+ * @return
+ *     true if any browser window may now hold a part of the default layer that
+ *     it was not previously sent, such that the default layer must be sent
+ *     again, false otherwise.
  */
-void guac_rdp_disp_set_published_monitors(guac_rdp_disp* disp,
+bool guac_rdp_disp_set_published_monitors(guac_rdp_disp* disp,
         const guac_rect* monitors, int count);
 
 /**

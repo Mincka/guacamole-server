@@ -36,6 +36,7 @@ check_PROGRAMS = test_rdp
 TESTS = $(check_PROGRAMS)
 
 test_rdp_SOURCES =                \
+    disp/arrange_monitors.c       \
     disp/should_decompose_copy.c  \
     fs/basename.c                 \
     fs/normalize_path.c

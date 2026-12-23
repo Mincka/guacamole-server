@@ -27,12 +27,17 @@
 #include <freerdp/freerdp.h>
 #include <freerdp/event.h>
 #include <guacamole/client.h>
+#include <guacamole/display.h>
 #include <guacamole/mem.h>
+#include <guacamole/protocol.h>
+#include <guacamole/protocol-constants.h>
 #include <guacamole/rect.h>
 #include <guacamole/timestamp.h>
 
+#include <limits.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -53,6 +58,8 @@ guac_rdp_disp* guac_rdp_disp_alloc(guac_client* client) {
     disp->monitors[0].requested_width  = 0;
     disp->monitors[0].requested_height = 0;
     disp->monitors[0].x_position  = 0;
+    disp->monitors[0].requested_top  = 0;
+    disp->monitors[0].requested_left = 0;
     disp->monitors[0].top_offset  = 0;
     disp->monitors[0].left_offset = 0;
     disp->monitors_count = 1;
@@ -105,7 +112,7 @@ static void guac_rdp_disp_channel_connected(rdpContext* context,
     /* Init module with current display size */
     guac_rdp_disp_set_size(guac_disp, rdp_client->settings,
             context->instance, guac_rdp_get_width(context->instance),
-            guac_rdp_get_height(context->instance), 0, 0);
+            guac_rdp_get_height(context->instance), 0, 0, 0);
 
     /* Store reference to the display update plugin once it's connected */
     DispClientContext* disp = (DispClientContext*) args->pInterface;
@@ -190,65 +197,221 @@ static void guac_rdp_disp_realloc_monitors(guac_rdp_disp* disp,
 
 }
 
-/**
- * Returns the x-offset of the monitor at the given position from the left edge
- * of the screen.
- *
- * @param disp
- *     The display update module to query.
- *
- * @param x_position
- *     The position of the monitor to query.
- *
- * @return
- *     The offset of the monitor at the given position from the left edge of
- *     the screen, in pixels.
- */
-static int guac_rdp_disp_get_left_offset(const guac_rdp_disp* disp, int x_position) {
+int guac_rdp_disp_scale_offset(int offset, int resolution,
+        int optimal_resolution) {
 
-    int x_offset = 0;
+    if (offset > GUAC_RDP_DISP_MAX_OFFSET)
+        offset = GUAC_RDP_DISP_MAX_OFFSET;
+    else if (offset < -GUAC_RDP_DISP_MAX_OFFSET)
+        offset = -GUAC_RDP_DISP_MAX_OFFSET;
 
-    /* Calculate the offset of the monitor from the left edge of the screen */
-    for (int i = 0; i < x_position; i++)
-        x_offset += disp->monitors[i].requested_width;
-
-    return x_offset;
+    return (int) ((long long) offset * resolution / optimal_resolution);
 
 }
 
 /**
- * Returns the "total" height of all monitors. This is not the sum of the
- * heights of all monitors, but rather the height of the entire screen.
- * It is the subtraction of the lowest point by the highest point.
+ * Returns the region occupied by the given monitor, relative to the top-left
+ * corner of the primary monitor.
  *
- * @param disp
- *     The display update module to query.
+ * @param monitor
+ *     The monitor to return the region of.
  *
  * @return
- *     The total height of the display, in pixels.
+ *     The region occupied by the given monitor.
  */
-static int guac_rdp_disp_get_total_height(const guac_rdp_disp* disp) {
+static guac_rect guac_rdp_disp_get_region(const guac_rdp_disp_monitor* monitor) {
+    guac_rect region;
+    guac_rect_init(&region, monitor->left_offset, monitor->top_offset,
+            monitor->requested_width, monitor->requested_height);
+    return region;
+}
 
-    int min_offset = 0;
-    int max_bottom = 0;
+/**
+ * Returns the smallest rectangle containing all given rectangles.
+ *
+ * @param rects
+ *     The rectangles that must be contained.
+ *
+ * @param count
+ *     The number of rectangles.
+ *
+ * @return
+ *     The smallest rectangle containing all given rectangles.
+ */
+static guac_rect guac_rdp_disp_get_bounds(const guac_rect* rects, int count) {
 
-    /* Loop through all monitors to find the maximum height */
-    for (int i = 0; i < disp->monitors_count; i++) {
+    guac_rect bounds = { 0 };
+    for (int i = 0; i < count; i++)
+        guac_rect_extend(&bounds, &rects[i]);
 
-        int requested_height = disp->monitors[i].requested_height;
-        int top_offset = disp->monitors[i].top_offset;
+    return bounds;
 
-        /* Find the highest point of the screen (the lowest top offset) */
-        if (top_offset < min_offset)
-            min_offset = top_offset;
+}
 
-        /* Find the lowest point of the screen */
-        if (top_offset + requested_height > max_bottom)
-            max_bottom = top_offset + requested_height;
+/**
+ * Returns the given value, limited to the given range.
+ *
+ * @param value
+ *     The value to limit.
+ *
+ * @param min
+ *     The smallest value to return.
+ *
+ * @param max
+ *     The largest value to return.
+ *
+ * @return
+ *     The value within the given range that is closest to the given value.
+ */
+static int guac_rdp_disp_clamp(int value, int min, int max) {
+    return value < min ? min : (value > max ? max : value);
+}
+
+/**
+ * Places the given monitor at the free position closest to the given position
+ * where it touches at least one of the monitors that have already been placed
+ * and does not overlap any of them.
+ *
+ * @param monitor
+ *     The monitor to place.
+ *
+ * @param left
+ *     The desired left offset of the monitor.
+ *
+ * @param top
+ *     The desired top offset of the monitor.
+ *
+ * @param placed
+ *     The regions of all monitors that have already been placed.
+ *
+ * @param placed_count
+ *     The number of monitors that have already been placed. There must be at
+ *     least one.
+ */
+static void guac_rdp_disp_place_monitor(guac_rdp_disp_monitor* monitor,
+        int left, int top, const guac_rect* placed, int placed_count) {
+
+    int width = monitor->requested_width;
+    int height = monitor->requested_height;
+    long long best_distance = LLONG_MAX;
+
+    for (int i = 0; i < placed_count; i++) {
+
+        const guac_rect* other = &placed[i];
+
+        /* When moved along the side of another monitor, the monitor must
+         * still touch that side */
+        int side_left = guac_rdp_disp_clamp(left, other->left - width + 1, other->right - 1);
+        int side_top = guac_rdp_disp_clamp(top, other->top - height + 1, other->bottom - 1);
+
+        const int candidates[4][2] = {
+            { other->right,         side_top              },
+            { other->left - width,  side_top              },
+            { side_left,            other->bottom         },
+            { side_left,            other->top - height   }
+        };
+
+        for (int j = 0; j < 4; j++) {
+
+            guac_rect candidate;
+            guac_rect_init(&candidate, candidates[j][0], candidates[j][1],
+                    width, height);
+
+            /* There is always at least one candidate which does not overlap
+             * anything: that beyond the right side of the rightmost monitor */
+            bool overlaps = false;
+            for (int k = 0; k < placed_count && !overlaps; k++)
+                overlaps = guac_rect_intersects(&candidate, &placed[k]);
+
+            if (overlaps)
+                continue;
+
+            long long x_distance = (long long) candidate.left - left;
+            long long y_distance = (long long) candidate.top - top;
+            long long distance = x_distance * x_distance + y_distance * y_distance;
+
+            if (distance < best_distance) {
+                best_distance = distance;
+                monitor->left_offset = candidate.left;
+                monitor->top_offset = candidate.top;
+            }
+
+        }
 
     }
 
-    return max_bottom - min_offset;
+}
+
+void guac_rdp_disp_arrange_monitors(guac_rdp_disp_monitor* monitors, int count) {
+
+    if (count < 1)
+        return;
+
+    guac_rdp_disp_monitor* primary = &monitors[0];
+    primary->left_offset = 0;
+    primary->top_offset = 0;
+
+    guac_rect* placed = guac_mem_alloc(count, sizeof(guac_rect));
+    bool* done = guac_mem_zalloc(count, sizeof(bool));
+    int placed_count = 0;
+
+    placed[placed_count++] = guac_rdp_disp_get_region(primary);
+    done[0] = true;
+
+    while (placed_count < count) {
+
+        /* Place monitors in order of their distance from the primary monitor,
+         * so that each has the monitors between it and the primary monitor to
+         * be placed against. Those without a meaningful position are last. */
+        int next = -1;
+        long long next_distance = LLONG_MAX;
+
+        for (int i = 1; i < count; i++) {
+
+            if (done[i])
+                continue;
+
+            const guac_rdp_disp_monitor* monitor = &monitors[i];
+            long long distance = LLONG_MAX;
+
+            if (monitor->requested_left != INT_MIN) {
+
+                /* Position of the center of the monitor, relative to the
+                 * top-left corner of the primary monitor */
+                int x = monitor->requested_left + monitor->requested_width / 2;
+                int y = monitor->requested_top + monitor->requested_height / 2;
+
+                if (x < 0 || x >= primary->requested_width
+                        || y < 0 || y >= primary->requested_height) {
+                    long long x_distance = x - primary->requested_width / 2;
+                    long long y_distance = y - primary->requested_height / 2;
+                    distance = x_distance * x_distance + y_distance * y_distance;
+                }
+
+            }
+
+            if (next == -1 || distance < next_distance) {
+                next = i;
+                next_distance = distance;
+            }
+
+        }
+
+        guac_rdp_disp_monitor* monitor = &monitors[next];
+        int left = monitor->requested_left;
+        if (next_distance == LLONG_MAX)
+            left = guac_rdp_disp_get_bounds(placed, placed_count).right;
+
+        guac_rdp_disp_place_monitor(monitor, left, monitor->requested_top,
+                placed, placed_count);
+
+        placed[placed_count++] = guac_rdp_disp_get_region(monitor);
+        done[next] = true;
+
+    }
+
+    guac_mem_free(done);
+    guac_mem_free(placed);
 
 }
 
@@ -285,6 +448,7 @@ static bool guac_rdp_disp_close_monitor(guac_rdp_disp* disp, int x_position) {
 
     /* Deallocate a monitor */
     guac_rdp_disp_realloc_monitors(disp, max_position);
+    guac_rdp_disp_arrange_monitors(disp->monitors, disp->monitors_count);
     disp->resize_needed = true;
 
     return true;
@@ -292,7 +456,8 @@ static bool guac_rdp_disp_close_monitor(guac_rdp_disp* disp, int x_position) {
 }
 
 void guac_rdp_disp_set_size(guac_rdp_disp* disp, guac_rdp_settings* settings,
-        freerdp* rdp_inst, int width, int height, int x_position, int top_offset) {
+        freerdp* rdp_inst, int width, int height, int x_position,
+        int top_offset, int left_offset) {
 
     int min_monitors_requested = x_position + 1;
 
@@ -335,25 +500,35 @@ void guac_rdp_disp_set_size(guac_rdp_disp* disp, guac_rdp_settings* settings,
             width -= 1;
 
         /* Reallocate monitors if needed */
-        if (disp->monitors_count < min_monitors_requested)
+        bool added = disp->monitors_count < min_monitors_requested;
+        if (added)
             guac_rdp_disp_realloc_monitors(disp, min_monitors_requested);
 
         guac_rdp_disp_monitor* monitor = &disp->monitors[x_position];
-            
+
+        /* All offsets are relative to the primary monitor */
+        if (x_position == 0) {
+            top_offset = 0;
+            left_offset = 0;
+        }
+
         /* Store deferred size if changed */
-        if (monitor->requested_width == width
+        if (!added && monitor->requested_width == width
                 && monitor->requested_height == height
                 && monitor->x_position == x_position
-                && monitor->top_offset == top_offset
-                && monitor->left_offset == guac_rdp_disp_get_left_offset(disp, x_position))
+                && monitor->requested_top == top_offset
+                && monitor->requested_left == left_offset)
             return;
 
-        disp->resize_needed       = true;
         monitor->requested_width  = width;
         monitor->requested_height = height;
         monitor->x_position       = x_position;
-        monitor->top_offset       = top_offset;
-        monitor->left_offset      = guac_rdp_disp_get_left_offset(disp, x_position);
+        monitor->requested_top    = top_offset;
+        monitor->requested_left   = left_offset;
+
+        guac_rdp_disp_arrange_monitors(disp->monitors, disp->monitors_count);
+        disp->resize_needed = true;
+
     }
 
     /* Try to close monitor or ignore request */
@@ -375,8 +550,16 @@ void guac_rdp_disp_update_size(guac_rdp_disp* disp,
         return;
 
     int monitors_count = disp->monitors_count;
-    int width = guac_rdp_disp_get_left_offset(disp, monitors_count);
-    int height = guac_rdp_disp_get_total_height(disp);
+
+    /* The remote desktop will be the size of the area covered by all monitors */
+    guac_rect* regions = guac_mem_alloc(monitors_count, sizeof(guac_rect));
+    for (int i = 0; i < monitors_count; i++)
+        regions[i] = guac_rdp_disp_get_region(&disp->monitors[i]);
+    guac_rect bounds = guac_rdp_disp_get_bounds(regions, monitors_count);
+    guac_mem_free(regions);
+
+    int width = guac_rect_width(&bounds);
+    int height = guac_rect_height(&bounds);
 
     /* Do NOT send requests unless the size will change */
     if (rdp_inst != NULL && !disp->resize_needed)
@@ -430,6 +613,19 @@ void guac_rdp_disp_update_size(guac_rdp_disp* disp,
 
         guac_mem_free(monitors);
 
+        /* The layout is normally published once the RDP server has resized the
+         * desktop. If only the arrangement of the monitors has changed, the
+         * size of the desktop has not, and the RDP server may not report
+         * anything. */
+        pthread_mutex_lock(&disp->published_lock);
+        guac_rect published = guac_rdp_disp_get_bounds(disp->published_monitors,
+                disp->published_monitors_count);
+        pthread_mutex_unlock(&disp->published_lock);
+
+        if (guac_rect_width(&published) == width
+                && guac_rect_height(&published) == height)
+            guac_rdp_disp_publish_layout(disp);
+
     }
 
 }
@@ -455,30 +651,124 @@ void guac_rdp_disp_reconnect_complete(guac_rdp_disp* disp) {
     disp->last_request = guac_timestamp_current();
 }
 
-void guac_rdp_disp_set_published_monitors(guac_rdp_disp* disp,
+bool guac_rdp_disp_set_published_monitors(guac_rdp_disp* disp,
         const guac_rect* monitors, int count) {
 
-    /* The default layer starts at the top of the topmost monitor, while
-     * offsets are relative to the primary monitor and may be negative */
-    int min_top = 0;
-    for (int i = 0; i < count; i++) {
-        if (monitors[i].top < min_top)
-            min_top = monitors[i].top;
-    }
+    /* The default layer starts at the top of the topmost monitor and the left
+     * side of the leftmost monitor, while offsets are relative to the primary
+     * monitor and may be negative */
+    guac_rect bounds = guac_rdp_disp_get_bounds(monitors, count);
 
     pthread_mutex_lock(&disp->published_lock);
 
-    disp->published_monitors = guac_mem_realloc_or_die(disp->published_monitors,
-            count, sizeof(guac_rect));
-    disp->published_monitors_count = count;
+    guac_rect* previous = disp->published_monitors;
+    int previous_count = disp->published_monitors_count;
+    guac_rect previous_bounds = guac_rdp_disp_get_bounds(previous, previous_count);
 
+    /* If a monitor was removed, later monitors have taken the place of those
+     * before them, and thus may differ even if their regions do not */
+    bool moved = count > 1 && count < previous_count;
+
+    guac_rect* published = guac_mem_alloc(count, sizeof(guac_rect));
     for (int i = 0; i < count; i++) {
-        disp->published_monitors[i] = monitors[i];
-        disp->published_monitors[i].top -= min_top;
-        disp->published_monitors[i].bottom -= min_top;
+
+        guac_rect_init(&published[i],
+                monitors[i].left - bounds.left, monitors[i].top - bounds.top,
+                guac_rect_width(&monitors[i]), guac_rect_height(&monitors[i]));
+
+        /* Each window has already been sent whatever was within its region.
+         * Anything outside the previous bounds of the default layer is new,
+         * and will be sent to all windows regardless. */
+        bool same_region = i < previous_count
+            && published[i].left == previous[i].left
+            && published[i].top == previous[i].top
+            && published[i].right <= previous[i].right
+            && published[i].bottom <= previous[i].bottom;
+
+        if (!same_region && previous_count > 0 && (count > 1 || previous_count > 1)
+                && guac_rect_intersects(&published[i], &previous_bounds))
+            moved = true;
+
     }
 
+    guac_mem_free(previous);
+    disp->published_monitors = published;
+    disp->published_monitors_count = count;
+
     pthread_mutex_unlock(&disp->published_lock);
+    return moved;
+
+}
+
+/**
+ * The maximum size of the JSON describing the layout of all monitors, in
+ * bytes, including null terminator.
+ */
+#define GUAC_RDP_DISP_LAYOUT_JSON_SIZE 2048
+
+void guac_rdp_disp_publish_layout(guac_rdp_disp* disp) {
+
+    guac_client* client = disp->client;
+    guac_rdp_client* rdp_client = (guac_rdp_client*) client->data;
+    guac_display_layer* default_layer = guac_display_default_layer(rdp_client->display);
+
+    /* Make json string containing monitor information */
+    char json[GUAC_RDP_DISP_LAYOUT_JSON_SIZE];
+    int pos = 0;
+    pos += snprintf(json + pos, sizeof(json) - pos, "{");
+
+    /* The regions being published, for guac_rdp_disp_should_decompose_copy() */
+    int monitors_count = disp->monitors_count;
+    guac_rect* published = guac_mem_alloc(monitors_count, sizeof(guac_rect));
+    int published_count = 0;
+
+    for (int i = 0; i < monitors_count; i++) {
+
+        /* Read each monitor only once, so that the regions recorded match
+         * those sent even if a new size is requested in the meantime */
+        guac_rdp_disp_monitor monitor = disp->monitors[i];
+
+        /* Skip monitors that have not been initialized yet */
+        if (monitor.requested_width == 0 || monitor.requested_height == 0)
+            continue;
+
+        /* Append monitor information to JSON string */
+        pos += snprintf(json + pos, sizeof(json) - pos,
+            "\"%d\": {\"left\":%d,\"top\":%d,\"width\":%d,\"height\":%d}",
+            i,
+            monitor.left_offset,
+            monitor.top_offset,
+            monitor.requested_width,
+            monitor.requested_height
+        );
+
+        published[published_count++] = guac_rdp_disp_get_region(&monitor);
+
+        /* Add comma between monitors, but not after the last one */
+        if (i + 1 < monitors_count)
+            pos += snprintf(json + pos, sizeof(json) - pos, ",");
+
+    }
+
+    snprintf(json + pos, sizeof(json) - pos, "}");
+
+    /* Record the regions before publishing them, so that no copy crossing them
+     * is sent once the client may already be cropping by them */
+    bool moved = guac_rdp_disp_set_published_monitors(disp, published,
+            published_count);
+    guac_mem_free(published);
+
+    /* Send monitor info to the client */
+    guac_protocol_send_set(client->socket, (const guac_layer*) default_layer,
+            GUAC_PROTOCOL_LAYER_PARAMETER_MULTIMON_LAYOUT, json);
+
+    /* Windows keep whatever they had already drawn when their region changes,
+     * and unchanged parts of the desktop are not normally sent again. This
+     * must follow the layout, such that it is drawn using that layout. */
+    if (moved) {
+        guac_display_resend_default_layer(rdp_client->display);
+        rdp_client->gdi_modified = 1;
+    }
 
 }
 
