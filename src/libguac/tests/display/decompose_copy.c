@@ -17,6 +17,7 @@
  * under the License.
  */
 
+#include "display-plan.h"
 #include "display-priv.h"
 
 #include <CUnit/CUnit.h>
@@ -223,10 +224,14 @@ static instruction_counts count_instructions(FILE* file, long offset, int copy_s
  *
  * @param count
  *     The number of blocks.
+ *
+ * @param resend
+ *     Whether guac_display_resend_default_layer() should be called before the
+ *     second frame.
  */
-static instruction_counts move_blocks(
+static instruction_counts move_blocks_resend(
         guac_display_should_decompose_copy_handler* handler,
-        int from, int to, int count) {
+        int from, int to, int count, bool resend) {
 
     FILE* file = tmpfile();
     CU_ASSERT_PTR_NOT_NULL_FATAL(file);
@@ -270,6 +275,9 @@ static instruction_counts move_blocks(
         guac_display_layer_close_raw(cursor, context);
     }
 
+    if (resend)
+        guac_display_resend_default_layer(display);
+
     finish_frame(display);
 
     int copy_source = layer->last_frame_buffer->index;
@@ -284,6 +292,15 @@ static instruction_counts move_blocks(
 
     return counts;
 
+}
+
+/**
+ * Equivalent to move_blocks_resend() without sending the default layer again.
+ */
+static instruction_counts move_blocks(
+        guac_display_should_decompose_copy_handler* handler,
+        int from, int to, int count) {
+    return move_blocks_resend(handler, from, to, count, false);
 }
 
 /**
@@ -340,5 +357,80 @@ void test_display__decompose_copy_cursor(void) {
     instruction_counts counts = move_blocks(crosses_edge, BLOCK_SIZE, -1, 1);
     CU_ASSERT_EQUAL(counts.copies, 0);
     CU_ASSERT_EQUAL(counts.images, 1);
+
+}
+
+/**
+ * Returns the number of pixels of the default layer covered by the operations
+ * planned for the next frame, which never overlap.
+ */
+static size_t get_planned_area(guac_display* display) {
+
+    size_t area = 0;
+
+    guac_rwlock_acquire_write_lock(&display->pending_frame.lock);
+    guac_rwlock_acquire_read_lock(&display->last_frame.lock);
+
+    guac_display_plan* plan = PFW_LFR_guac_display_plan_create(display);
+    if (plan != NULL) {
+
+        for (size_t i = 0; i < plan->length; i++) {
+            guac_display_plan_operation* op = &plan->ops[i];
+            if (op->layer == display->default_layer
+                    && op->type != GUAC_DISPLAY_PLAN_OPERATION_NOP)
+                area += (size_t) guac_rect_width(&op->dest) * guac_rect_height(&op->dest);
+        }
+
+        guac_display_plan_free(plan);
+
+    }
+
+    guac_rwlock_release_lock(&display->last_frame.lock);
+    guac_rwlock_release_lock(&display->pending_frame.lock);
+
+    return area;
+
+}
+
+/**
+ * Verifies that guac_display_resend_default_layer() causes the next frame, and
+ * only the next frame, to contain the whole default layer even if nothing has
+ * changed.
+ */
+void test_display__resend_default_layer_unchanged(void) {
+
+    guac_client* client = guac_client_alloc();
+    CU_ASSERT_PTR_NOT_NULL_FATAL(client);
+    guac_display* display = guac_display_alloc(client);
+
+    guac_display_layer* layer = guac_display_default_layer(display);
+    guac_display_layer_resize(layer, MONITOR_EDGE * 2, BLOCK_SIZE);
+
+    guac_display_layer_raw_context* context = guac_display_layer_open_raw(layer);
+    draw_blocks(context, BLOCK_SIZE, 1);
+    guac_display_layer_close_raw(layer, context);
+    finish_frame(display);
+
+    CU_ASSERT_EQUAL(get_planned_area(display), 0);
+
+    guac_display_resend_default_layer(display);
+    CU_ASSERT_EQUAL(get_planned_area(display), MONITOR_EDGE * 2 * BLOCK_SIZE);
+
+    CU_ASSERT_EQUAL(get_planned_area(display), 0);
+
+    guac_display_free(display);
+    guac_client_free(client);
+
+}
+
+/**
+ * Verifies that nothing is copied from the previous frame if the default layer
+ * is being sent again, even if such a copy would otherwise be allowed.
+ */
+void test_display__resend_default_layer_no_copies(void) {
+
+    instruction_counts counts = move_blocks_resend(crosses_edge, 0, BLOCK_SIZE * 2, 1, true);
+    CU_ASSERT_EQUAL(counts.copies, 0);
+    CU_ASSERT(counts.images >= 1);
 
 }
