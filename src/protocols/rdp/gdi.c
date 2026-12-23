@@ -19,6 +19,7 @@
 
 #include "channels/disp.h"
 #include "color.h"
+#include "gdi.h"
 #include "rdp.h"
 #include "settings.h"
 
@@ -34,6 +35,7 @@
 #include <guacamole/rect.h>
 #include <winpr/wtypes.h>
 
+#include <pthread.h>
 #include <stddef.h>
 
 void guac_rdp_gdi_mark_frame(rdpContext* context, int starting) {
@@ -93,6 +95,23 @@ BOOL guac_rdp_gdi_begin_paint(rdpContext* context) {
 
 }
 
+void guac_rdp_gdi_set_modified(guac_rdp_client* rdp_client) {
+    pthread_mutex_lock(&(rdp_client->gdi_modified_lock));
+    rdp_client->gdi_modified = 1;
+    pthread_mutex_unlock(&(rdp_client->gdi_modified_lock));
+}
+
+int guac_rdp_gdi_clear_modified(guac_rdp_client* rdp_client) {
+
+    pthread_mutex_lock(&(rdp_client->gdi_modified_lock));
+    int modified = rdp_client->gdi_modified;
+    rdp_client->gdi_modified = 0;
+    pthread_mutex_unlock(&(rdp_client->gdi_modified_lock));
+
+    return modified;
+
+}
+
 BOOL guac_rdp_gdi_end_paint(rdpContext* context) {
 
     guac_client* client = ((rdp_freerdp_context*) context)->client;
@@ -136,7 +155,7 @@ BOOL guac_rdp_gdi_end_paint(rdpContext* context) {
     guac_rect_constrain(&dst_rect, &current_context->bounds);
     guac_rect_extend(&current_context->dirty, &dst_rect);
 
-    rdp_client->gdi_modified = 1;
+    guac_rdp_gdi_set_modified(rdp_client);
 
 paint_complete:
 
@@ -192,7 +211,7 @@ BOOL guac_rdp_gdi_desktop_resize(rdpContext* context) {
     guac_display_layer_close_raw(default_layer, current_context);
 
     /* Send the layout that the desktop was resized to fit */
-    guac_rdp_disp_publish_layout(rdp_client->disp);
+    guac_rdp_disp_desktop_resized(rdp_client->disp, gdi->width, gdi->height);
 
     /* Set default pointer after resizing to ensure it is visible when adding
      * a new monitor */

@@ -242,10 +242,11 @@ void test_disp__published_monitors_moved(void) {
     memset(&disp, 0, sizeof(disp));
     pthread_mutex_init(&disp.published_lock, NULL);
 
-    /* A monitor added to the right affects nothing already sent */
+    /* A monitor added to the right needs whatever is already there, as the
+     * desktop may have been larger than the layout */
     CU_ASSERT_FALSE(publish(&disp, single, 1));
     CU_ASSERT_FALSE(publish(&disp, single, 1));
-    CU_ASSERT_FALSE(publish(&disp, right, 2));
+    CU_ASSERT_TRUE(publish(&disp, right, 2));
     CU_ASSERT_FALSE(publish(&disp, right, 2));
 
     /* The size of the desktop is the same, but the monitors have swapped */
@@ -253,6 +254,7 @@ void test_disp__published_monitors_moved(void) {
     CU_ASSERT_EQUAL(disp.published_monitors[0].left, 1000);
     CU_ASSERT_EQUAL(disp.published_monitors[1].left, 0);
 
+    CU_ASSERT_TRUE(publish(&disp, left_right, 3));
     CU_ASSERT_FALSE(publish(&disp, left_right, 3));
 
     /* Removing the left monitor moves both others */

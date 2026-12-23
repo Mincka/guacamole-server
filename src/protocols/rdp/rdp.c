@@ -964,11 +964,10 @@ static int guac_rdp_handle_connection(guac_client* client) {
                 (wait_result = rdp_guac_client_wait_for_events(client, 0)) > 0);
 
         /* Notify display of any changes to the GDI that may have occurred
-         * while handling events/messages */
-        if (rdp_client->gdi_modified) {
+         * while handling events/messages (the flag is cleared first, such that
+         * a change made by another thread in the meantime is not lost) */
+        if (guac_rdp_gdi_clear_modified(rdp_client))
             guac_display_render_thread_notify_modified(rdp_client->render_thread);
-            rdp_client->gdi_modified = 0;
-        }
 
         /* Handle any input events that have been received */
         guac_rdp_handle_input_events(rdp_client);

@@ -20,8 +20,32 @@
 #ifndef GUAC_RDP_GDI_H
 #define GUAC_RDP_GDI_H
 
+#include "rdp.h"
+
 #include <freerdp/freerdp.h>
 #include <guacamole/protocol.h>
+
+/**
+ * Records that the graphical state of FreeRDP's GDI has changed, or that a
+ * frame must otherwise be sent. This function may be called by any thread.
+ *
+ * @param rdp_client
+ *     The guac_rdp_client of the RDP connection that was modified.
+ */
+void guac_rdp_gdi_set_modified(guac_rdp_client* rdp_client);
+
+/**
+ * Returns whether guac_rdp_gdi_set_modified() has been called since the last
+ * call to this function. To avoid missing changes, this must be called BEFORE
+ * notifying the render thread of those changes.
+ *
+ * @param rdp_client
+ *     The guac_rdp_client of the RDP connection to check.
+ *
+ * @return
+ *     Non-zero if there have been changes, zero otherwise.
+ */
+int guac_rdp_gdi_clear_modified(guac_rdp_client* rdp_client);
 
 /**
  * Notifies the internal GDI implementation that a frame is either starting or

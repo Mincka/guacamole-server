@@ -115,6 +115,19 @@ typedef struct guac_rdp_disp {
     guac_client* client;
 
     /**
+     * Lock which guards everything else in this structure, except for
+     * published_monitors and published_monitors_count, as sizes are requested
+     * by the threads of users while the RDP client thread applies them.
+     *
+     * If the message_lock of the guac_rdp_client is also needed, it MUST be
+     * acquired first, as it is already held whenever FreeRDP invokes a
+     * callback while handling events. This lock must therefore not be held
+     * while calling any function that sends RDP messages. It also must not be
+     * acquired by anything called while guac_display holds its own locks.
+     */
+    pthread_mutex_t lock;
+
+    /**
      * Display control interface.
      */
     DispClientContext* disp;
@@ -148,6 +161,31 @@ typedef struct guac_rdp_disp {
     bool resize_needed;
 
     /**
+     * The monitors as they were when last sent to the RDP server. This differs
+     * from the monitors array if further changes have been requested since. The
+     * RDP server applies only what it has been sent, so this is what must be
+     * published to the client. NULL if nothing has been sent.
+     */
+    guac_rdp_disp_monitor* sent_monitors;
+
+    /**
+     * The number of entries in sent_monitors.
+     */
+    int sent_monitors_count;
+
+    /**
+     * The width of the remote desktop as last reported by the RDP server, in
+     * pixels, or 0 if the RDP server has not resized the desktop.
+     */
+    int desktop_width;
+
+    /**
+     * The height of the remote desktop as last reported by the RDP server, in
+     * pixels, or 0 if the RDP server has not resized the desktop.
+     */
+    int desktop_height;
+
+    /**
      * The monitor regions last published to the client in the
      * "multimon-layout" parameter, in coordinates of the default layer. Each
      * browser window holds only its own region of the default layer, so these
@@ -165,8 +203,9 @@ typedef struct guac_rdp_disp {
 
     /**
      * Lock which guards published_monitors and published_monitors_count,
-     * which are written by the RDP client thread and read while guac_display
-     * flushes a frame.
+     * which are written when a layout is published and read while guac_display
+     * flushes a frame. If the other lock of this structure is also needed, it
+     * must be acquired first.
      */
     pthread_mutex_t published_lock;
 
@@ -300,15 +339,22 @@ int guac_rdp_disp_scale_offset(int offset, int resolution,
 void guac_rdp_disp_arrange_monitors(guac_rdp_disp_monitor* monitors, int count);
 
 /**
- * Sends the current monitor layout to all connected clients using the
- * "multimon-layout" parameter of the default layer. If this changes which part
- * of the default layer is held by any browser window, the default layer is
- * sent again in full with the next frame.
+ * Signals the given display update module that the RDP server has resized the
+ * remote desktop. The monitor layout last sent to the RDP server is sent to all
+ * connected clients using the "multimon-layout" parameter of the default layer.
+ * If this changes which part of the default layer is held by any browser
+ * window, the default layer is sent again in full with the next frame.
  *
  * @param disp
- *     The display update module whose layout should be sent.
+ *     The display update module to signal.
+ *
+ * @param width
+ *     The new width of the remote desktop, in pixels.
+ *
+ * @param height
+ *     The new height of the remote desktop, in pixels.
  */
-void guac_rdp_disp_publish_layout(guac_rdp_disp* disp);
+void guac_rdp_disp_desktop_resized(guac_rdp_disp* disp, int width, int height);
 
 /**
  * Sends an actual display update request to the RDP server based on previous

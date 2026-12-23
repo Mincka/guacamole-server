@@ -241,6 +241,9 @@ int guac_client_init(guac_client* client, int argc, char** argv) {
     guac_rwlock_init(&(rdp_client->lock));
     pthread_mutex_init(&(rdp_client->message_lock), &(rdp_client->attributes));
 
+    /* Init lock for tracking changes to the GDI */
+    pthread_mutex_init(&(rdp_client->gdi_modified_lock), NULL);
+
     /* Set handlers */
     client->join_handler = guac_rdp_user_join_handler;
     client->join_pending_handler = guac_rdp_join_pending_handler;
@@ -329,6 +332,7 @@ int guac_rdp_client_free_handler(guac_client* client) {
 
     guac_rwlock_destroy(&(rdp_client->lock));
     pthread_mutex_destroy(&(rdp_client->message_lock));
+    pthread_mutex_destroy(&(rdp_client->gdi_modified_lock));
 
     /* Free client data */
     guac_mem_free(rdp_client);

@@ -123,9 +123,16 @@ typedef struct guac_rdp_client {
 
     /**
      * Whether the graphical state of FreeRDP's GDI has changed since the last
-     * time a frame was sent to the client.
+     * time a frame was sent to the client. Guarded by gdi_modified_lock; use
+     * guac_rdp_gdi_set_modified() and guac_rdp_gdi_clear_modified().
      */
     int gdi_modified;
+
+    /**
+     * Lock which guards gdi_modified. No other lock is ever acquired while
+     * this lock is held.
+     */
+    pthread_mutex_t gdi_modified_lock;
 
     /**
      * The current instance of the guac_display render thread. If the thread
