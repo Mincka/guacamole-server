@@ -234,14 +234,13 @@ typedef int guac_user_clipboard_handler(guac_user* user, guac_stream* stream,
  *   Negative values are allowed (monitor to the left of primary).
  *
  *   Special value: INT_MIN signals "not provided by the connecting
- *   client" and is dispatched to the protocol handler so it can fall
- *   back to its legacy layout convention (the RDP handler treats it
- *   as a request to use the horizontal-row cumulative-sum-by-
- *   x_position computation, matching pre-non-linear-layout clients).
- *   The libguac wire-handler maps an absent 5th `size` opcode
- *   argument to INT_MIN; protocol implementations that consume this
- *   handler should test for INT_MIN explicitly rather than treating
- *   it as a regular coordinate.
+ *   client" and is dispatched to the protocol handler so it can choose
+ *   a position itself, as for clients that do not send this argument
+ *   (a row of monitors in order of x_position is the preferred layout,
+ *   but the position chosen is up to the protocol handler). The libguac
+ *   wire-handler maps an absent 5th `size` opcode argument to INT_MIN;
+ *   protocol implementations that consume this handler should test for
+ *   INT_MIN explicitly rather than treating it as a regular coordinate.
  *
  * @return
  *     Zero if the size event has been successfully handled, non-zero

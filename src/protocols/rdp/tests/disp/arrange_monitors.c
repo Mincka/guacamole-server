@@ -98,7 +98,8 @@ static void assert_valid(const guac_rdp_disp_monitor* monitors, int count) {
 
 /**
  * Verifies that monitors are placed in a row in order of position if the
- * client does not provide left offsets, as is the case for older clients.
+ * client does not provide left offsets, as is the case for older clients, and
+ * that a monitor too far below that row to touch it is placed below instead.
  */
 void test_disp__arrange_monitors_no_left_offset(void) {
 
@@ -112,6 +113,16 @@ void test_disp__arrange_monitors_no_left_offset(void) {
     assert_valid(monitors, 3);
     ASSERT_PLACED_AT(monitors[1], 1920, 50);
     ASSERT_PLACED_AT(monitors[2], 3200, 0);
+
+    /* The closest position touching the primary monitor is below it */
+    guac_rdp_disp_monitor below[] = {
+        MONITOR(0,       0,    1920, 1080),
+        MONITOR(INT_MIN, 1500, 1280, 720)
+    };
+
+    guac_rdp_disp_arrange_monitors(below, 2);
+    assert_valid(below, 2);
+    ASSERT_PLACED_AT(below[1], 1919, 1080);
 
 }
 
@@ -213,6 +224,13 @@ void test_disp__scale_offset(void) {
     CU_ASSERT_EQUAL(guac_rdp_disp_scale_offset(1920, 96, 96), 1920);
     CU_ASSERT_EQUAL(guac_rdp_disp_scale_offset(INT_MAX, 96, 96), GUAC_RDP_DISP_MAX_OFFSET);
     CU_ASSERT_EQUAL(guac_rdp_disp_scale_offset(INT_MIN, 96, 96), -GUAC_RDP_DISP_MAX_OFFSET);
+
+    /* Neither invalid nor extreme resolutions may produce unusable offsets */
+    CU_ASSERT_EQUAL(guac_rdp_disp_scale_offset(-1920, 96, 0), -1920);
+    CU_ASSERT_EQUAL(guac_rdp_disp_scale_offset(1920, 0, 96), 1920);
+    CU_ASSERT_EQUAL(guac_rdp_disp_scale_offset(1920, 96, -96), 1920);
+    CU_ASSERT_EQUAL(guac_rdp_disp_scale_offset(INT_MAX, INT_MAX, 1), GUAC_RDP_DISP_MAX_OFFSET);
+    CU_ASSERT_EQUAL(guac_rdp_disp_scale_offset(INT_MIN, INT_MAX, 1), -GUAC_RDP_DISP_MAX_OFFSET);
 }
 
 /**

@@ -159,6 +159,8 @@ typedef struct guac_rdp_client {
      * FreeRDP event handle that is set with SetEvent() when at least one input
      * event has been added to the input_events queue. When all input events
      * have been processed, this event handle is cleared with ResetEvent().
+     * This is also set to wake the RDP client thread when another thread has
+     * called guac_rdp_gdi_set_modified().
      */
     HANDLE input_event_queued;
 

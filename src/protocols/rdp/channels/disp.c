@@ -35,6 +35,9 @@
 #include <guacamole/rect.h>
 #include <guacamole/timestamp.h>
 
+#include <winpr/synch.h>
+#include <winpr/wtsapi.h>
+
 #include <limits.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -72,6 +75,8 @@ guac_rdp_disp* guac_rdp_disp_alloc(guac_client* client) {
     disp->sent_monitors_count = 0;
     disp->desktop_width = 0;
     disp->desktop_height = 0;
+    disp->windows_changed = false;
+    disp->sent_windows_changed = false;
 
     /* No layout has been published to the client */
     disp->published_monitors = NULL;
@@ -221,7 +226,19 @@ int guac_rdp_disp_scale_offset(int offset, int resolution,
     else if (offset < -GUAC_RDP_DISP_MAX_OFFSET)
         offset = -GUAC_RDP_DISP_MAX_OFFSET;
 
-    return (int) ((long long) offset * resolution / optimal_resolution);
+    /* Resolutions are provided by the client and are not necessarily valid */
+    if (resolution <= 0 || optimal_resolution <= 0)
+        return offset;
+
+    long long scaled = (long long) offset * resolution / optimal_resolution;
+
+    if (scaled > GUAC_RDP_DISP_MAX_OFFSET)
+        return GUAC_RDP_DISP_MAX_OFFSET;
+
+    if (scaled < -GUAC_RDP_DISP_MAX_OFFSET)
+        return -GUAC_RDP_DISP_MAX_OFFSET;
+
+    return (int) scaled;
 
 }
 
@@ -466,6 +483,7 @@ static bool guac_rdp_disp_close_monitor(guac_rdp_disp* disp, int x_position) {
     guac_rdp_disp_realloc_monitors(disp, max_position);
     guac_rdp_disp_arrange_monitors(disp->monitors, disp->monitors_count);
     disp->resize_needed = true;
+    disp->windows_changed = true;
 
     return true;
 
@@ -526,8 +544,10 @@ static bool guac_rdp_disp_store_size(guac_rdp_disp* disp,
 
         /* Reallocate monitors if needed */
         bool added = disp->monitors_count < min_monitors_requested;
-        if (added)
+        if (added) {
             guac_rdp_disp_realloc_monitors(disp, min_monitors_requested);
+            disp->windows_changed = true;
+        }
 
         guac_rdp_disp_monitor* monitor = &disp->monitors[x_position];
 
@@ -704,11 +724,15 @@ void guac_rdp_disp_update_size(guac_rdp_disp* disp,
     disp->last_request = guac_timestamp_current();
     disp->resize_needed = false;
 
+    /* Whether windows have been opened or closed is published along with the
+     * layout that results */
+    bool windows_changed = disp->windows_changed;
+    disp->windows_changed = false;
+
     int monitors_count = disp->monitors_count;
-    guac_mem_free(disp->sent_monitors);
-    disp->sent_monitors = guac_mem_alloc(monitors_count, sizeof(guac_rdp_disp_monitor));
-    disp->sent_monitors_count = monitors_count;
-    memcpy(disp->sent_monitors, disp->monitors,
+    guac_rdp_disp_monitor* sending = guac_mem_alloc(monitors_count,
+            sizeof(guac_rdp_disp_monitor));
+    memcpy(sending, disp->monitors,
             guac_mem_ckd_mul_or_die(monitors_count, sizeof(guac_rdp_disp_monitor)));
 
     /* Init monitors layout */
@@ -722,21 +746,48 @@ void guac_rdp_disp_update_size(guac_rdp_disp* disp,
 
         /* Set current monitor properties */
         monitors[i].Flags = primary_monitor;
-        monitors[i].Left = disp->sent_monitors[i].left_offset;
-        monitors[i].Top = disp->sent_monitors[i].top_offset;
-        monitors[i].Width = disp->sent_monitors[i].requested_width;
-        monitors[i].Height = disp->sent_monitors[i].requested_height;
+        monitors[i].Left = sending[i].left_offset;
+        monitors[i].Top = sending[i].top_offset;
+        monitors[i].Width = sending[i].requested_width;
+        monitors[i].Height = sending[i].requested_height;
         monitors[i].Orientation = 0;
         monitors[i].PhysicalWidth = 0;
         monitors[i].PhysicalHeight = 0;
     }
+
+    /* Send display update notification (the lock of the display update module
+     * must not be held while sending RDP messages) */
+    pthread_mutex_unlock(&disp->lock);
+    UINT status = channel->SendMonitorLayout(channel, monitors_count, monitors);
+    guac_mem_free(monitors);
+    pthread_mutex_lock(&disp->lock);
+
+    /* The RDP server still has the previous layout if nothing was sent */
+    if (status != CHANNEL_RC_OK) {
+
+        disp->windows_changed = disp->windows_changed || windows_changed;
+
+        pthread_mutex_unlock(&disp->lock);
+        pthread_mutex_unlock(&(rdp_client->message_lock));
+
+        guac_mem_free(sending);
+        guac_client_log(disp->client, GUAC_LOG_WARNING, "Display update "
+                "could not be sent (error %u).", (unsigned int) status);
+        return;
+
+    }
+
+    guac_mem_free(disp->sent_monitors);
+    disp->sent_monitors = sending;
+    disp->sent_monitors_count = monitors_count;
+    disp->sent_windows_changed = disp->sent_windows_changed || windows_changed;
 
     /* The layout is normally published once the RDP server has resized the
      * desktop. If the desktop already has the size needed, the RDP server may
      * not report anything. This is the case if only the arrangement of the
      * monitors has changed, or if a change was reverted before the RDP server
      * applied it. */
-    guac_rect desktop = guac_rdp_disp_get_desktop(disp->sent_monitors, monitors_count);
+    guac_rect desktop = guac_rdp_disp_get_desktop(sending, monitors_count);
     int width = guac_rect_width(&desktop);
     int height = guac_rect_height(&desktop);
 
@@ -748,16 +799,21 @@ void guac_rdp_disp_update_size(guac_rdp_disp* disp,
     bool same_size = (disp->desktop_width == width && disp->desktop_height == height)
         || (guac_rect_width(&published) == width && guac_rect_height(&published) == height);
 
-    /* Send display update notification */
     pthread_mutex_unlock(&disp->lock);
-    channel->SendMonitorLayout(channel, monitors_count, monitors);
-    pthread_mutex_unlock(&(rdp_client->message_lock));
 
-    guac_mem_free(monitors);
-
+    /* Publish before releasing message_lock, such that no newer layout can be
+     * sent and the display cannot be freed by a disconnect in the meantime */
     if (same_size)
         guac_rdp_disp_publish_layout(disp);
 
+    pthread_mutex_unlock(&(rdp_client->message_lock));
+
+}
+
+void guac_rdp_disp_channel_closed(guac_rdp_disp* disp) {
+    pthread_mutex_lock(&disp->lock);
+    disp->disp = NULL;
+    pthread_mutex_unlock(&disp->lock);
 }
 
 int guac_rdp_disp_reconnect_needed(guac_rdp_disp* disp) {
@@ -837,21 +893,16 @@ bool guac_rdp_disp_set_published_monitors(guac_rdp_disp* disp,
 }
 
 /**
- * The maximum size of the JSON describing the layout of all monitors, in
- * bytes, including null terminator.
+ * The maximum size of the JSON describing the layout of one monitor, in bytes.
+ * This is larger than the description of a monitor having the longest possible
+ * value for each of its properties.
  */
-#define GUAC_RDP_DISP_LAYOUT_JSON_SIZE 2048
+#define GUAC_RDP_DISP_LAYOUT_JSON_MONITOR_SIZE 128
 
 static void guac_rdp_disp_publish_layout(guac_rdp_disp* disp) {
 
     guac_client* client = disp->client;
     guac_rdp_client* rdp_client = (guac_rdp_client*) client->data;
-    guac_display_layer* default_layer = guac_display_default_layer(rdp_client->display);
-
-    /* Make json string containing monitor information */
-    char json[GUAC_RDP_DISP_LAYOUT_JSON_SIZE];
-    int pos = 0;
-    pos += snprintf(json + pos, sizeof(json) - pos, "{");
 
     /* Hold the lock until the layout has been sent, such that the last layout
      * received by the client is always that within published_monitors */
@@ -866,6 +917,14 @@ static void guac_rdp_disp_publish_layout(guac_rdp_disp* disp) {
         monitors_count = disp->monitors_count;
     }
 
+    /* Make json string containing monitor information, with space for the
+     * enclosing braces and null terminator */
+    size_t json_size = guac_mem_ckd_mul_or_die(monitors_count + 1,
+            GUAC_RDP_DISP_LAYOUT_JSON_MONITOR_SIZE);
+    char* json = guac_mem_alloc(json_size);
+    size_t pos = 0;
+    json[pos++] = '{';
+
     /* The regions being published, for guac_rdp_disp_should_decompose_copy() */
     guac_rect* published = guac_mem_alloc(monitors_count, sizeof(guac_rect));
     int published_count = 0;
@@ -878,9 +937,12 @@ static void guac_rdp_disp_publish_layout(guac_rdp_disp* disp) {
         if (monitor.requested_width == 0 || monitor.requested_height == 0)
             continue;
 
-        /* Append monitor information to JSON string */
-        pos += snprintf(json + pos, sizeof(json) - pos,
-            "\"%d\": {\"left\":%d,\"top\":%d,\"width\":%d,\"height\":%d}",
+        /* Append monitor information to JSON string, with a comma between
+         * monitors */
+        size_t remaining = json_size - pos - 2;
+        int length = snprintf(json + pos, remaining,
+            "%s\"%d\": {\"left\":%d,\"top\":%d,\"width\":%d,\"height\":%d}",
+            published_count > 0 ? "," : "",
             i,
             monitor.left_offset,
             monitor.top_offset,
@@ -888,15 +950,20 @@ static void guac_rdp_disp_publish_layout(guac_rdp_disp* disp) {
             monitor.requested_height
         );
 
-        published[published_count++] = guac_rdp_disp_get_region(&monitor);
+        /* This cannot happen, as the buffer is sized for the longest possible
+         * description of each monitor */
+        if (length < 0 || (size_t) length >= remaining) {
+            json[pos] = '\0';
+            break;
+        }
 
-        /* Add comma between monitors, but not after the last one */
-        if (i + 1 < monitors_count)
-            pos += snprintf(json + pos, sizeof(json) - pos, ",");
+        pos += length;
+        published[published_count++] = guac_rdp_disp_get_region(&monitor);
 
     }
 
-    snprintf(json + pos, sizeof(json) - pos, "}");
+    json[pos++] = '}';
+    json[pos] = '\0';
 
     /* Record the regions before publishing them, so that no copy crossing them
      * is sent once the client may already be cropping by them */
@@ -904,9 +971,18 @@ static void guac_rdp_disp_publish_layout(guac_rdp_disp* disp) {
             published_count);
     guac_mem_free(published);
 
+    /* A window opened in place of another has not been sent anything, even if
+     * its region is the same. A single window always holds the whole default
+     * layer. */
+    if (disp->sent_windows_changed && published_count > 1)
+        moved = true;
+
+    disp->sent_windows_changed = false;
+
     /* Send monitor info to the client */
-    guac_protocol_send_set(client->socket, (const guac_layer*) default_layer,
+    guac_protocol_send_set(client->socket, GUAC_DEFAULT_LAYER,
             GUAC_PROTOCOL_LAYER_PARAMETER_MULTIMON_LAYOUT, json);
+    guac_mem_free(json);
 
     pthread_mutex_unlock(&disp->lock);
 
@@ -914,8 +990,15 @@ static void guac_rdp_disp_publish_layout(guac_rdp_disp* disp) {
      * and unchanged parts of the desktop are not normally sent again. This
      * must follow the layout, such that it is drawn using that layout. */
     if (moved) {
+
         guac_display_resend_default_layer(rdp_client->display);
         guac_rdp_gdi_set_modified(rdp_client);
+
+        /* The RDP client thread notifies the render thread of changes. Wake
+         * that thread, as it may otherwise wait until the RDP server sends
+         * something, and this function is also called by other threads. */
+        SetEvent(rdp_client->input_event_queued);
+
     }
 
 }

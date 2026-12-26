@@ -120,15 +120,19 @@ typedef struct guac_rdp_disp {
      * by the threads of users while the RDP client thread applies them.
      *
      * If the message_lock of the guac_rdp_client is also needed, it MUST be
-     * acquired first, as it is already held whenever FreeRDP invokes a
-     * callback while handling events. This lock must therefore not be held
-     * while calling any function that sends RDP messages. It also must not be
-     * acquired by anything called while guac_display holds its own locks.
+     * acquired first, as it is usually already held when FreeRDP invokes a
+     * callback while handling events. Callbacks must not rely on this, as
+     * FreeRDP may also invoke them from its own threads. This lock must
+     * therefore not be held while calling any function that sends RDP
+     * messages. It also must not be acquired by anything called while
+     * guac_display holds its own locks.
      */
     pthread_mutex_t lock;
 
     /**
-     * Display control interface.
+     * Display control interface, or NULL if the display update channel is not
+     * connected. While this is non-NULL and message_lock is held, the
+     * guac_display of the connection exists and is not being freed.
      */
     DispClientContext* disp;
 
@@ -172,6 +176,20 @@ typedef struct guac_rdp_disp {
      * The number of entries in sent_monitors.
      */
     int sent_monitors_count;
+
+    /**
+     * Whether any monitor has been added or removed since a layout was last
+     * sent to the RDP server.
+     */
+    bool windows_changed;
+
+    /**
+     * Whether any monitor had been added or removed when a layout was sent to
+     * the RDP server, where no layout has been published to the client since.
+     * A window which has taken the place of another has not been sent the
+     * contents of its region, even if that region has not changed.
+     */
+    bool sent_windows_changed;
 
     /**
      * The width of the remote desktop as last reported by the RDP server, in
@@ -292,8 +310,10 @@ void guac_rdp_disp_load_plugin(rdpContext* context);
  *
  * @param left_offset
  *   The offset of the monitor from the left side of the primary monitor, in
- *   pixels, or INT_MIN if not known. If not known, the monitor is placed to
- *   the right of all monitors with lower positions.
+ *   pixels, or INT_MIN if not known. If not known, the preferred position of
+ *   the monitor is to the right of all monitors having known positions, at the
+ *   given top offset. As with any monitor, it is placed at the closest
+ *   position acceptable to the RDP server, which may differ.
  */
 void guac_rdp_disp_set_size(guac_rdp_disp* disp, guac_rdp_settings* settings,
         freerdp* rdp_inst, int width, int height, int x_position,
@@ -301,7 +321,9 @@ void guac_rdp_disp_set_size(guac_rdp_disp* disp, guac_rdp_settings* settings,
 
 /**
  * Converts an offset between monitors from client pixels to remote pixels,
- * first limiting it to GUAC_RDP_DISP_MAX_OFFSET in either direction.
+ * limiting both the given offset and the result to GUAC_RDP_DISP_MAX_OFFSET in
+ * either direction. If either resolution is not positive, the offset is not
+ * converted.
  *
  * @param offset
  *     The offset to convert, in client pixels.
@@ -328,7 +350,12 @@ int guac_rdp_disp_scale_offset(int offset, int resolution,
  * positions of browser windows, which typically have space between them (the
  * borders and toolbars of those windows) or overlap. A monitor whose window is
  * mostly in front of the primary monitor's window has no meaningful position,
- * and is placed to the right of all others.
+ * nor has a monitor whose left offset is not known. The preferred position of
+ * such a monitor is to the right of all monitors that have already been
+ * placed, at its requested top offset. Every monitor is placed at the
+ * acceptable position closest to its preferred position, which is not
+ * necessarily in the same direction: a monitor requested far below the bottom
+ * of its neighbors may be placed below them rather than beside them.
  *
  * @param monitors
  *     The monitors to arrange. The first is the primary monitor.
@@ -377,6 +404,18 @@ void guac_rdp_disp_desktop_resized(guac_rdp_disp* disp, int width, int height);
  */
 void guac_rdp_disp_update_size(guac_rdp_disp* disp,
         guac_rdp_settings* settings, freerdp* rdp_inst);
+
+/**
+ * Signals the given display update module that the display update channel can
+ * no longer be used, regardless of whether FreeRDP has reported that it was
+ * disconnected. This MUST be called while holding message_lock, after
+ * disconnecting from the RDP server and before the guac_display of the
+ * connection is freed.
+ *
+ * @param disp
+ *     The display update module to signal.
+ */
+void guac_rdp_disp_channel_closed(guac_rdp_disp* disp);
 
 /**
  * Signals the given display update module that the requested reconnect has

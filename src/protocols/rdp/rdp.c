@@ -1054,6 +1054,11 @@ static int guac_rdp_handle_connection(guac_client* client) {
     /* Disconnect client and channels */
     pthread_mutex_lock(&(rdp_client->message_lock));
     freerdp_disconnect(rdp_inst);
+
+    /* No thread may use the display update channel, nor publish a layout to
+     * the display that is about to be freed, from this point on */
+    guac_rdp_disp_channel_closed(rdp_client->disp);
+
     pthread_mutex_unlock(&(rdp_client->message_lock));
 
     /* Stop render loop */

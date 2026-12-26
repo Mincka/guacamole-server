@@ -55,7 +55,8 @@ test_rdp_CFLAGS =                \
 test_rdp_LDADD =               \
     @CUNIT_LIBS@               \
     @LIBGUAC_CLIENT_RDP_LTLIB@ \
-    @LIBGUAC_LTLIB@
+    @LIBGUAC_LTLIB@            \
+    @RDP_LIBS@
 
 #
 # Autogenerate test runner

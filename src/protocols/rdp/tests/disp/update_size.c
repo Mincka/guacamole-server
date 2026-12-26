@@ -24,10 +24,14 @@
 
 #include <CUnit/CUnit.h>
 #include <freerdp/client/disp.h>
+#include <freerdp/freerdp.h>
 #include <guacamole/client.h>
 #include <guacamole/display.h>
 #include <guacamole/mem.h>
 #include <guacamole/socket.h>
+#include <winpr/error.h>
+#include <winpr/synch.h>
+#include <winpr/wtsapi.h>
 
 #include <pthread.h>
 #include <stdbool.h>
@@ -46,6 +50,12 @@
  * The width and height of each monitor, in pixels.
  */
 #define SIZE 1000
+
+/**
+ * The number of secondary monitors used to verify that large layouts can be
+ * published.
+ */
+#define MANY_MONITORS 64
 
 /**
  * The number of changes made by each thread of the concurrency test.
@@ -67,10 +77,31 @@ typedef struct disp_test {
      */
     guac_socket* broadcast_socket;
 
+    /**
+     * The client of the simulated connection.
+     */
     guac_client* client;
+
+    /**
+     * The RDP-specific data of the client.
+     */
     guac_rdp_client rdp_client;
+
+    /**
+     * The settings of the simulated connection.
+     */
     guac_rdp_settings settings;
+
+    /**
+     * The simulated display update channel.
+     */
     DispClientContext channel;
+
+    /**
+     * Stands in for the FreeRDP instance of an established RDP session, such
+     * that layouts are sent only if something has changed. It is never used.
+     */
+    freerdp rdp_inst;
 
 } disp_test;
 
@@ -81,10 +112,22 @@ typedef struct disp_test {
 static int layouts_sent;
 
 /**
- * The size of the desktop needed for the layout last received by the simulated
- * RDP server. Written only while message_lock is held.
+ * The width of the desktop needed for the layout last received by the
+ * simulated RDP server. Written only while message_lock is held.
  */
-static int sent_width, sent_height;
+static int sent_width;
+
+/**
+ * The height of the desktop needed for the layout last received by the
+ * simulated RDP server. Written only while message_lock is held.
+ */
+static int sent_height;
+
+/**
+ * The value returned by the simulated RDP server. If this is not
+ * CHANNEL_RC_OK, the layout is not received.
+ */
+static UINT send_status;
 
 /**
  * Simulated RDP server, which only records the size of the layout.
@@ -93,6 +136,9 @@ static UINT send_monitor_layout(DispClientContext* context, UINT32 count,
         DISPLAY_CONTROL_MONITOR_LAYOUT* monitors) {
 
     int left = 0, top = 0, right = 0, bottom = 0;
+
+    if (send_status != CHANNEL_RC_OK)
+        return send_status;
 
     for (UINT32 i = 0; i < count; i++) {
         int monitor_right = monitors[i].Left + (int) monitors[i].Width;
@@ -133,6 +179,7 @@ static disp_test* disp_test_alloc(void) {
     pthread_mutexattr_settype(&test->rdp_client.attributes, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(&test->rdp_client.message_lock, &test->rdp_client.attributes);
     pthread_mutex_init(&test->rdp_client.gdi_modified_lock, NULL);
+    test->rdp_client.input_event_queued = CreateEvent(NULL, TRUE, FALSE, NULL);
     test->rdp_client.display = guac_display_alloc(test->client);
     test->rdp_client.disp = guac_rdp_disp_alloc(test->client);
 
@@ -143,9 +190,10 @@ static disp_test* disp_test_alloc(void) {
     test->rdp_client.disp->disp = &test->channel;
 
     layouts_sent = 0;
+    send_status = CHANNEL_RC_OK;
     test->rdp_client.disp->last_request = 0;
-    guac_rdp_disp_set_size(test->rdp_client.disp, &test->settings, NULL,
-            SIZE, SIZE, 0, 0, 0);
+    guac_rdp_disp_set_size(test->rdp_client.disp, &test->settings,
+            &test->rdp_inst, SIZE, SIZE, 0, 0, 0);
     guac_rdp_disp_desktop_resized(test->rdp_client.disp, SIZE, SIZE);
     CU_ASSERT_EQUAL_FATAL(layouts_sent, 1);
 
@@ -165,6 +213,7 @@ static void disp_test_free(disp_test* test) {
     test->client->socket = test->broadcast_socket;
     guac_client_free(test->client);
 
+    CloseHandle(test->rdp_client.input_event_queued);
     pthread_mutex_destroy(&test->rdp_client.gdi_modified_lock);
     pthread_mutex_destroy(&test->rdp_client.message_lock);
     pthread_mutexattr_destroy(&test->rdp_client.attributes);
@@ -182,7 +231,8 @@ static void disp_test_free(disp_test* test) {
 static void request(disp_test* test, bool now, int index, int size, int left) {
     guac_rdp_disp* disp = test->rdp_client.disp;
     disp->last_request = now ? 0 : guac_timestamp_current();
-    guac_rdp_disp_set_size(disp, &test->settings, NULL, size, size, index, 0, left);
+    guac_rdp_disp_set_size(disp, &test->settings, &test->rdp_inst, size, size,
+            index, 0, left);
 }
 
 /**
@@ -247,10 +297,25 @@ void test_disp__publish_only_sent(void) {
     assert_published(test, 2);
 
     /* The monitor is opened again before its removal is sent. The RDP server
-     * has nothing to do. */
+     * has nothing to do, but the new window has not been sent anything. */
+    guac_rdp_gdi_clear_modified(&test->rdp_client);
     request(test, true, 1, SIZE, -SIZE);
     CU_ASSERT_EQUAL(layouts_sent, 3);
     assert_published(test, 2);
+    CU_ASSERT_TRUE(guac_rdp_gdi_clear_modified(&test->rdp_client));
+
+    /* The RDP client thread is woken to notify the render thread */
+    CU_ASSERT_EQUAL(WaitForSingleObject(test->rdp_client.input_event_queued, 0),
+            WAIT_OBJECT_0);
+
+    /* Nothing is sent if nothing has changed */
+    request(test, true, 1, SIZE, -SIZE);
+    CU_ASSERT_EQUAL(layouts_sent, 3);
+    test->rdp_client.disp->last_request = 0;
+    guac_rdp_disp_update_size(test->rdp_client.disp, &test->settings,
+            &test->rdp_inst);
+    CU_ASSERT_EQUAL(layouts_sent, 3);
+    CU_ASSERT_FALSE(guac_rdp_gdi_clear_modified(&test->rdp_client));
 
     disp_test_free(test);
 
@@ -290,20 +355,113 @@ void test_disp__publish_same_size(void) {
 }
 
 /**
+ * Verifies that a layout which could not be sent to the RDP server is neither
+ * published nor taken as the layout of the desktop.
+ */
+void test_disp__publish_not_sent(void) {
+
+    disp_test* test = disp_test_alloc();
+
+    request(test, true, 1, SIZE, SIZE);
+    guac_rdp_disp_desktop_resized(test->rdp_client.disp, SIZE * 2, SIZE);
+    guac_rdp_gdi_clear_modified(&test->rdp_client);
+
+    /* The monitors would swap places, which needs no resize */
+    send_status = ERROR_INTERNAL_ERROR;
+    request(test, true, 1, SIZE, -SIZE);
+    send_status = CHANNEL_RC_OK;
+
+    CU_ASSERT_EQUAL(layouts_sent, 2);
+    assert_published(test, 2);
+    CU_ASSERT_EQUAL(test->rdp_client.disp->published_monitors[0].left, 0);
+    CU_ASSERT_EQUAL(test->rdp_client.disp->sent_monitors[1].left_offset, SIZE);
+    CU_ASSERT_FALSE(guac_rdp_gdi_clear_modified(&test->rdp_client));
+
+    /* A resize of the desktop publishes what the RDP server was sent */
+    guac_rdp_disp_desktop_resized(test->rdp_client.disp, SIZE * 2, SIZE);
+    CU_ASSERT_EQUAL(test->rdp_client.disp->published_monitors[0].left, 0);
+
+    disp_test_free(test);
+
+}
+
+/**
+ * Verifies that nothing is sent nor published once the display update channel
+ * has been closed, as the display may then be freed.
+ */
+void test_disp__channel_closed(void) {
+
+    disp_test* test = disp_test_alloc();
+
+    request(test, true, 1, SIZE, SIZE);
+    guac_rdp_disp_desktop_resized(test->rdp_client.disp, SIZE * 2, SIZE);
+
+    pthread_mutex_lock(&test->rdp_client.message_lock);
+    guac_rdp_disp_channel_closed(test->rdp_client.disp);
+    pthread_mutex_unlock(&test->rdp_client.message_lock);
+
+    request(test, true, 1, SIZE, -SIZE);
+    CU_ASSERT_EQUAL(layouts_sent, 2);
+    CU_ASSERT_EQUAL(test->rdp_client.disp->published_monitors[0].left, 0);
+
+    disp_test_free(test);
+
+}
+
+/**
+ * Verifies that a layout having far more monitors than is practical can be
+ * published.
+ */
+void test_disp__publish_many_monitors(void) {
+
+    disp_test* test = disp_test_alloc();
+    test->settings.max_secondary_monitors = MANY_MONITORS;
+
+    /* Use the longest possible value for each offset */
+    for (int i = 1; i <= MANY_MONITORS; i++)
+        request(test, true, i, SIZE, -GUAC_RDP_DISP_MAX_OFFSET);
+
+    CU_ASSERT_EQUAL(layouts_sent, MANY_MONITORS + 1);
+    guac_rdp_disp_desktop_resized(test->rdp_client.disp, sent_width, sent_height);
+    assert_published(test, MANY_MONITORS + 1);
+
+    disp_test_free(test);
+
+}
+
+/**
+ * The parameters of user_thread().
+ */
+typedef struct user_thread_params {
+
+    /**
+     * The test that the thread is part of.
+     */
+    disp_test* test;
+
+    /**
+     * The seed of the sequence of changes made by the thread.
+     */
+    unsigned int seed;
+
+} user_thread_params;
+
+/**
  * Thread which repeatedly adds, moves and removes monitors, as the thread of a
  * user would.
  */
 static void* user_thread(void* data) {
 
-    disp_test* test = (disp_test*) data;
-    unsigned int seed = 1;
+    user_thread_params* params = (user_thread_params*) data;
+    disp_test* test = params->test;
+    unsigned int seed = params->seed;
 
     for (int i = 0; i < ITERATIONS; i++) {
         int index = 1 + rand_r(&seed) % 3;
         int size = rand_r(&seed) % 3 ? SIZE : 0;
         int left = (rand_r(&seed) % 5 - 2) * SIZE;
-        guac_rdp_disp_set_size(test->rdp_client.disp, &test->settings, NULL,
-                size, size, index, 0, left);
+        guac_rdp_disp_set_size(test->rdp_client.disp, &test->settings,
+                &test->rdp_inst, size, size, index, 0, left);
     }
 
     return NULL;
@@ -322,8 +480,9 @@ void test_disp__concurrent_changes(void) {
     guac_rdp_disp* disp = rdp_client->disp;
 
     pthread_t users[2];
+    user_thread_params params[2] = { { test, 1 }, { test, 2 } };
     for (int i = 0; i < 2; i++)
-        CU_ASSERT_EQUAL_FATAL(pthread_create(&users[i], NULL, user_thread, test), 0);
+        CU_ASSERT_EQUAL_FATAL(pthread_create(&users[i], NULL, user_thread, &params[i]), 0);
 
     /* Do as the RDP client thread does, without limiting how often updates
      * may be sent */
@@ -332,7 +491,7 @@ void test_disp__concurrent_changes(void) {
         pthread_mutex_lock(&disp->lock);
         disp->last_request = 0;
         pthread_mutex_unlock(&disp->lock);
-        guac_rdp_disp_update_size(disp, &test->settings, NULL);
+        guac_rdp_disp_update_size(disp, &test->settings, &test->rdp_inst);
 
         /* FreeRDP callbacks are invoked with message_lock held */
         pthread_mutex_lock(&rdp_client->message_lock);
@@ -349,7 +508,7 @@ void test_disp__concurrent_changes(void) {
 
     /* Send and apply whatever remains */
     disp->last_request = 0;
-    guac_rdp_disp_update_size(disp, &test->settings, NULL);
+    guac_rdp_disp_update_size(disp, &test->settings, &test->rdp_inst);
     guac_rdp_disp_desktop_resized(disp, sent_width, sent_height);
 
     CU_ASSERT_EQUAL(disp->sent_monitors_count, disp->monitors_count);
